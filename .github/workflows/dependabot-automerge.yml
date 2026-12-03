@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 30
     concurrency:
       group: dependabot-automerge-${{ github.event.check_suite.app.slug }}-${{ github.event.check_suite.pull_requests[0].number }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     # The head_branch prefix only skips unrelated suites early; the author and commit checks below are what enforce dependabot
     if: ${{ github.event_name == 'check_suite' && github.event.check_suite.app.slug == 'spacelift-io' && startsWith(github.event.check_suite.head_branch, 'dependabot/') && github.event.check_suite.conclusion == 'neutral' && github.event.check_suite.pull_requests[0].number != null }}
     steps:
