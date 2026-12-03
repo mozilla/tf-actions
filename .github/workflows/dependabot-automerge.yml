@@ -1,0 +1,195 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# Reusable workflow that merges Dependabot PRs whose Spacelift plans all report no changes. Call it from a workflow
+# triggered by `check_suite: types: [completed]` on the default branch; see README.md for setup and behaviour.
+
+name: Automerge no-op dependabot PRs
+
+on:
+  workflow_call:
+    inputs:
+      app_id:
+        description: "ID of the GitHub App that merges the PR. It must be able to bypass the default branch ruleset"
+        type: string
+        required: true
+      stack_prefix:
+        description: 'Prefix of the Spacelift stack names derived from Terraform root paths (e.g. "admin-")'
+        type: string
+        required: false
+        default: ""
+      stack_overrides:
+        description: 'Stacks whose names are not derived from their root path, one "<root dir> <stack name>" pair per line'
+        type: string
+        required: false
+        default: ""
+    secrets:
+      app_private_key:
+        description: "Private key of the GitHub App that merges the PR"
+        required: true
+
+permissions: {}
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: dependabot-automerge-${{ github.event.check_suite.app.slug }}-${{ github.event.check_suite.pull_requests[0].number }}
+      cancel-in-progress: true
+    # The head_branch prefix only skips unrelated suites early; the author and commit checks below are what enforce dependabot
+    if: ${{ github.event_name == 'check_suite' && github.event.check_suite.app.slug == 'spacelift-io' && startsWith(github.event.check_suite.head_branch, 'dependabot/') && github.event.check_suite.conclusion == 'neutral' && github.event.check_suite.pull_requests[0].number != null }}
+    steps:
+      - name: Generate GH App token
+        id: generate-token
+        uses: actions/create-github-app-token@v3.3.0
+        with:
+          app-id: ${{ inputs.app_id }}
+          private-key: ${{ secrets.app_private_key }}
+          permission-actions: read
+          permission-checks: read
+          permission-contents: write
+          permission-pull-requests: write
+          permission-statuses: read
+      # check_suite runs check out the default branch, which is what the expected stack list is read from
+      - uses: actions/checkout@v7.0.1
+        with:
+          token: ${{ steps.generate-token.outputs.token }}
+          persist-credentials: false
+      - env:
+          PR_NUMBER: ${{ github.event.check_suite.pull_requests[0].number }}
+          HEAD_SHA: ${{ github.event.check_suite.head_sha }}
+          CHECK_SUITE_ID: ${{ github.event.check_suite.id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          STACK_PREFIX: ${{ inputs.stack_prefix }}
+          STACK_OVERRIDES: ${{ inputs.stack_overrides }}
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Pin the head commit being validated. The merge is restricted to this SHA, so anything pushed
+          # after this point causes the merge to be refused
+          if [ "$(gh pr view "$PR_NUMBER" --json state,headRefOid,baseRefName -q '.state + " " + .headRefOid + " " + .baseRefName')" != "OPEN $HEAD_SHA $DEFAULT_BRANCH" ]; then
+            echo "PR is no longer open, its head is no longer $HEAD_SHA, or it does not target $DEFAULT_BRANCH, exiting"
+            exit 0
+          fi
+          echo "Validating head commit $HEAD_SHA"
+
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .user.login)" != "dependabot[bot]" ]; then
+            echo "PR was not opened by dependabot, exiting"
+            exit 0
+          fi
+
+          # Spacelift only plans Terraform, so refuse any PR that touches files outside Terraform roots
+          FILES="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --paginate --jq '.[] | .filename, (.previous_filename // empty)')"
+          if [ -z "$FILES" ]; then
+            echo "::warning::GitHub returned no files for the PR, exiting"
+            exit 0
+          fi
+          UNEXPECTED_FILES="$(printf '%s\n' "$FILES" | grep -vE '^[^/]+/tf/(.*/)?(\.terraform\.lock\.hcl|[^/]+\.tf)$' || true)"
+          if [ -n "$UNEXPECTED_FILES" ]; then
+            echo "PR modifies files outside of Terraform roots, exiting"
+            echo "Unexpected files: $UNEXPECTED_FILES"
+            exit 0
+          fi
+
+          # Refuse any PR containing commits not authored by dependabot with a verified signature
+          COMMITS="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/commits" --paginate --jq '.[] | "\(.sha) \(.author.login) \(.commit.verification.verified)"')"
+          if [ -z "$COMMITS" ]; then
+            echo "::warning::GitHub returned no commits for the PR, exiting"
+            exit 0
+          fi
+          UNEXPECTED_COMMITS="$(printf '%s\n' "$COMMITS" | grep -v ' dependabot\[bot\] true$' || true)"
+          if [ -n "$UNEXPECTED_COMMITS" ]; then
+            echo "PR contains commits not authored by dependabot, exiting"
+            echo "Unexpected commits: $UNEXPECTED_COMMITS"
+            exit 0
+          fi
+
+          # 'gh pr merge --admin' bypasses the default branch ruleset, so enforce its required checks and workflows here
+          RULES="$(gh api "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH")"
+          REQUIRED_CHECKS="$(echo "$RULES" | jq -c '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]')"
+          REQUIRED_WORKFLOWS="$(echo "$RULES" | jq -c '[.[] | select(.type == "workflows") | .parameters.workflows[].path]')"
+
+          # Set PAGER to blank otherwise `pr checks --watch` throws up
+          PAGER='' gh pr checks "$PR_NUMBER" --watch --required --interval 15 || echo "Some required checks failed or are missing"
+          # `gh pr checks --required` doesn't list checks from required workflows, so wait up to 10 minutes for their runs
+          for _ in $(seq 40); do
+            PENDING_WORKFLOWS="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&per_page=100" --jq '[.workflow_runs[] | select(.status == "completed") | .path]' \
+              | jq -r --argjson required "$REQUIRED_WORKFLOWS" '$required - . | join(", ")')"
+            [ -n "$PENDING_WORKFLOWS" ] || break
+            echo "Waiting for required workflows: $PENDING_WORKFLOWS"
+            sleep 15
+          done
+          echo "Required checks and workflows have finished"
+
+          # Look up required checks by name: `gh pr checks --required` only lists checks that exist, so a required check GitHub never created would be skipped
+          PASSING_CHECKS="$(gh pr checks "$PR_NUMBER" --json name,bucket --jq '[.[] | select(.bucket == "pass" or .bucket == "skipping") | .name]' || true)"
+          PASSING_WORKFLOWS="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$HEAD_SHA&per_page=100" --jq '[.workflow_runs[] | select(.conclusion == "success") | .path]')"
+          MISSING_REQUIRED="$(jq -nr --arg branch "$DEFAULT_BRANCH" --argjson checks "$REQUIRED_CHECKS" --argjson workflows "$REQUIRED_WORKFLOWS" \
+            --argjson passing_checks "${PASSING_CHECKS:-null}" --argjson passing_workflows "$PASSING_WORKFLOWS" \
+            'if ($checks | length) == 0 then "no required checks found for \($branch)" else ($checks - $passing_checks) + ($workflows - $passing_workflows) | join(", ") end' \
+            || echo "could not compare required checks")"
+          if [ -n "$MISSING_REQUIRED" ]; then
+            echo "::warning::Required checks or workflows are missing or not passing, exiting: $MISSING_REQUIRED"
+            exit 0
+          fi
+
+          # Spacelift reports a plan with no changes as a neutral check titled "Plan contains no changes"
+          SPACELIFT_CHECKS="$(gh api "repos/$GITHUB_REPOSITORY/check-suites/$CHECK_SUITE_ID/check-runs" --paginate --jq '.check_runs[] | "\(.name): \(.status) \(.conclusion) (\(.output.title))"')"
+          echo "Spacelift checks: $SPACELIFT_CHECKS"
+          if [ -z "$SPACELIFT_CHECKS" ] || echo "$SPACELIFT_CHECKS" | grep -qvE ': completed neutral \(Plan contains no changes\)$'; then
+            echo "Spacelift plans are not all no-ops, exiting"
+            exit 0
+          fi
+
+          # Make sure all the expected stacks actually have checks, Github sometimes fails to create them
+          EXPECTED_STACKS=""
+          while read -r f; do
+            d="$(dirname "$f")"
+            case "$d/" in
+              *modules/*) roots="$(find "${d%%/tf/*}/tf" -name '*.tf' -not -path '*modules/*' -not -path '*/.terraform/*' -printf '%h\n')" ;;
+              *) roots="$d" ;;
+            esac
+            while read -r r; do
+              [ -n "$r" ] || continue
+              s="$(printf '%s\n' "$STACK_OVERRIDES" | awk -v r="$r" '$1 == r { print $2; exit }')"
+              [ -n "$s" ] || s="$STACK_PREFIX$(echo "$r" | sed -E 's#/tf/?#-#g; s#-$##; s#/#-#g')"
+              EXPECTED_STACKS="$EXPECTED_STACKS$s"$'\n'
+            done <<< "$roots"
+          done <<< "$FILES"
+          EXPECTED_STACKS="$(printf '%s' "$EXPECTED_STACKS" | sort -u)"
+          MISSING_STACKS="$(comm -23 <(printf '%s\n' "$EXPECTED_STACKS") <(printf '%s\n' "$SPACELIFT_CHECKS" | sed 's/: .*//; s#^spacelift/##' | sort -u) | paste -sd, -)"
+          if [ -z "$EXPECTED_STACKS" ] || [ -n "$MISSING_STACKS" ]; then
+            echo "::warning::No no-op plan reported for every expected stack, exiting. Expected: $(printf '%s' "$EXPECTED_STACKS" | paste -sd, -). Missing: $MISSING_STACKS"
+            exit 0
+          fi
+
+          if [ "$(gh pr view "$PR_NUMBER" --json state,headRefOid,baseRefName -q '.state + " " + .headRefOid + " " + .baseRefName')" != "OPEN $HEAD_SHA $DEFAULT_BRANCH" ]; then
+            echo "PR is no longer open, its head is no longer $HEAD_SHA, or it does not target $DEFAULT_BRANCH, exiting"
+          else
+            echo "No errors or changes detected in TF plan(s) - automerging!"
+
+            # 'gh pr merge' can error with 'Base branch was modified' if too many PRs merge at once, retry if it does
+            MERGED=false
+            for attempt in 1 2 3 4 5; do
+              if MERGE_OUTPUT="$(gh pr merge "$PR_NUMBER" --admin --merge --match-head-commit "$HEAD_SHA" 2>&1)"; then
+                echo "$MERGE_OUTPUT"
+                gh pr comment "$PR_NUMBER" --body "Automerged: every Spacelift plan reports no changes. See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" || echo "Could not comment on PR"
+                MERGED=true
+                break
+              fi
+              echo "Merge attempt $attempt failed: $MERGE_OUTPUT"
+              echo "$MERGE_OUTPUT" | grep -q 'Base branch was modified' || break
+              sleep $((attempt < 5 ? 5 + RANDOM % 10 : 0))
+            done
+            if [ "$MERGED" != true ]; then
+              if [ "$(gh pr view "$PR_NUMBER" --json state -q .state)" = MERGED ]; then
+                echo "PR was already merged, exiting"
+                exit 0
+              fi
+              gh pr comment "$PR_NUMBER" --body "Automerge failed. See $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID: $MERGE_OUTPUT" || echo "Could not comment on PR"
+              echo "Merge failed"
+              exit 1
+            fi
+          fi

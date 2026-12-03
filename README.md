@@ -68,3 +68,45 @@ jobs:
       with:
         tfpath: ${{ matrix.directory }}
 ```
+
+## Dependabot automerge
+
+The `.github/workflows/dependabot-automerge.yml` reusable workflow merges Dependabot PRs once every Spacelift plan they trigger reports no changes. It merges with `gh pr merge --admin`, which bypasses the default branch ruleset, so it re-checks the ruleset itself before merging.
+
+Inputs:
+* `app_id` (required): ID of the GitHub App that merges the PR. The app must be able to bypass the default branch ruleset.
+* `stack_prefix`: Prefix of the Spacelift stack names derived from Terraform root paths. Defaults to "".
+* `stack_overrides`: Stacks whose names are not derived from their root path, one `<root dir> <stack name>` pair per line. Defaults to "".
+
+Secrets:
+* `app_private_key` (required): Private key of the GitHub App that merges the PR.
+
+```
+name: Automerge no-op dependabot PRs
+
+on:
+  check_suite:
+    types: [completed]
+
+jobs:
+  automerge:
+    uses: mozilla/tf-actions/.github/workflows/dependabot-automerge.yml@<commit sha>
+    with:
+      app_id: ${{ vars.AUTOMERGE_APP_ID }}
+    secrets:
+      app_private_key: ${{ secrets.DEPENDABOT_AUTOMERGE_KEY }}
+```
+
+Requirements:
+* The caller workflow must be on the default branch. GitHub only starts `check_suite` workflows from the default branch, so changes to the caller can't be tested from a PR.
+* Dependabot must be configured for the `terraform` or `opentofu` ecosystem, and the repository must use the `<dir>/tf/<root>` layout, with shared modules under `<dir>/tf/modules/`.
+
+What it checks before merging:
+1. The Spacelift (`spacelift-io`) check suite completed as `neutral`. Spacelift reports a plan with no changes as a neutral check titled "Plan contains no changes", and a plan with changes as `success`.
+2. The PR is open, targets the default branch, and is still at the commit that was validated. The merge uses `--match-head-commit`.
+3. Dependabot opened the PR, and every commit is authored by Dependabot with a verified signature.
+4. Every changed file is a `.tf` or `.terraform.lock.hcl` file under `<dir>/tf/`.
+5. Every check and workflow that the default branch ruleset requires exists on the commit and passed. Each is looked up by name, because `gh pr checks --required` only lists checks that exist. The workflow waits for the required checks, and up to 10 minutes for the required workflow runs. Optional checks aren't waited on, because some never finish (for example an `atlantis/plan` and `Semantic PR` often hang indefinitely).
+6. Every Spacelift stack that should have planned the change reported "Plan contains no changes". A change to `<dir>/tf/<root>` expects the stack named `stack_prefix` + the root path with each `/tf/` and `/` replaced by `-` (for example `myapp/tf/prod` expects `myapp-prod`), unless `stack_overrides` names the root. A change under `<dir>/tf/modules/` expects every root under `<dir>/tf/`. A stack whose check GitHub never created therefore blocks the merge instead of being skipped, and so does a changed root or module that no stack watches.
+
+A failed check ends the run with a `::warning::` annotation and exit code 0, which leaves the PR open for a human. `check_suite` runs report on the default branch's latest commit, so failing the run would mark the default branch red. The run does fail, and so marks it red, when the merge itself fails (after commenting on the PR) or when a GitHub API call errors. If a Spacelift check arrives late, the suite completes again and the workflow re-runs on its own. A late required check does not re-trigger it, so re-run the workflow or merge by hand.
