@@ -20,16 +20,6 @@ runs:
         # Nothing after this step runs a git operation, so the checkout
         # credentials do not need to outlive it.
         persist-credentials: false
-    - name: Install jq
-      shell: bash
-      run: |
-        # "****** INSTALL JQ ******"
-
-        if ! command -v "jq" > /dev/null; then
-          sudo apt-get update
-          sudo apt-get install jq
-        fi
-        jq --version
     - name: Install json2hcl
       shell: bash
       run: |
