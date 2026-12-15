@@ -30,14 +30,14 @@ jobs:
       - name: Get Changed TF directories (with ignore_dir)
         if: ${{ inputs.ignore_dir != '' }}
         id: search_with_ignore
-        uses: mozilla/tf-actions/matrixify@main
+        uses: $/matrixify
         with:
           filter_file: "*.tf"
           ignore_dir: ${{ inputs.ignore_dir }}
       - name: Get Changed TF directories (no ignore_dir)
         if: ${{ inputs.ignore_dir == '' }}
         id: search_no_ignore
-        uses: mozilla/tf-actions/matrixify@main
+        uses: $/matrixify
         with:
           filter_file: "*.tf"
       - name: Set output
@@ -76,6 +76,6 @@ jobs:
           tofu_version: ${{ env.OPENTOFU_VERSION }}
       - id: terraform-checks
         name: Terraform Checks
-        uses: mozilla/tf-actions/ci@main
+        uses: $/ci
         with:
           tfpath: ${{ matrix.directory }}
