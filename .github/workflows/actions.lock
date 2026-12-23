@@ -10,7 +10,7 @@ workflows:
     '.github/workflows/tf-lint.yml':
         - 'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830'
         - 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
-        - 'opentofu/setup-opentofu@fc711fa910b93cba0f3fbecaafc9f42fd0c411cb'
+        - 'opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4'
         - 'opentofu/setup-opentofu@v2.0.0'
 dependencies:
     'actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830':
@@ -33,9 +33,9 @@ dependencies:
         commit: 'sha1-64ab729a6294000f5aa4a4bc0b73d1f32bc45510'
         owner_id: 44036562
         repo_id: 642580244
-    'opentofu/setup-opentofu@fc711fa910b93cba0f3fbecaafc9f42fd0c411cb':
-        ref: 'v2.0.0'
-        commit: 'sha1-fc711fa910b93cba0f3fbecaafc9f42fd0c411cb'
+    'opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4':
+        ref: 'v2.0.2'
+        commit: 'sha1-a1320f892987e89d278cc92dc5adc984fb93aca4'
         owner_id: 142061836
         repo_id: 696284666
     'opentofu/setup-opentofu@v2.0.0':
