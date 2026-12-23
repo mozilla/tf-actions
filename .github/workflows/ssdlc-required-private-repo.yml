@@ -43,4 +43,4 @@ jobs:
     permissions:
       contents: read
       actions: read
-    uses: mozilla/ssdlc-actions/.github/workflows/code-security-analysis-private-repo.yml@fefef2fcb29fdf47eaf1fc7417d50adc0cd1b717
+    uses: mozilla/ssdlc-actions/.github/workflows/code-security-analysis-private-repo.yml@6b054c77d84f18fe235251d4cbf00342eb215af0
