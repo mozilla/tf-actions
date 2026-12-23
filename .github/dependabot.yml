@@ -1,0 +1,11 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directories:
+      - "/"
+      - "/ci"
+      - "/matrixify"
+    cooldown:
+      default-days: 14
+    schedule:
+      interval: weekly
